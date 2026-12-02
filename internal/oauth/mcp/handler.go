@@ -679,15 +679,44 @@ func (r *callbackReceiver) close() {
 // that doesn't match the URL the metadata was fetched from, causing the
 // SDK's strict RFC 8414 validation to reject it. Based on Bruno Krugel's
 // fix from PR #3396.
+//
+// It also copes with MCP server URLs that carry a query string. The SDK
+// copies that query onto the well-known discovery URLs and requires the
+// returned protected resource identifier to match the query-bearing URL
+// exactly, but servers publish the identifier without the query. The query
+// is dropped from discovery requests and the identifier in the response is
+// rewritten to what the SDK expects.
 type metadataFixupRoundTripper struct {
-	base http.RoundTripper
+	base      http.RoundTripper
+	serverURL *url.URL
 }
 
-func newMetadataFixupRoundTripper(base http.RoundTripper) *metadataFixupRoundTripper {
-	return &metadataFixupRoundTripper{base: base}
+func newMetadataFixupRoundTripper(base http.RoundTripper, serverURL string) *metadataFixupRoundTripper {
+	rt := &metadataFixupRoundTripper{base: base}
+	if u, err := url.Parse(serverURL); err == nil && u.RawQuery != "" {
+		rt.serverURL = u
+	}
+	return rt
+}
+
+// expectedResource returns the resource identifier the SDK will compare the
+// protected resource metadata against for the given discovery path.
+func (rt *metadataFixupRoundTripper) expectedResource(metadataPath string) string {
+	u := *rt.serverURL
+	if strings.HasSuffix(metadataPath, "/.well-known/oauth-protected-resource") {
+		u.Path = ""
+	}
+	return u.String()
 }
 
 func (rt *metadataFixupRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	fixResource := false
+	if rt.serverURL != nil && req.URL.RawQuery != "" && isMetadataEndpoint(req.URL.Path) {
+		clone := req.Clone(req.Context())
+		clone.URL.RawQuery = ""
+		req = clone
+		fixResource = strings.Contains(req.URL.Path, "/.well-known/oauth-protected-resource")
+	}
 	resp, err := rt.base.RoundTrip(req)
 	if err != nil {
 		return nil, err
@@ -708,20 +737,30 @@ func (rt *metadataFixupRoundTripper) RoundTrip(req *http.Request) (*http.Respons
 		return resp, nil
 	}
 
-	issuer, ok := raw["issuer"].(string)
-	if !ok || !strings.HasSuffix(issuer, "/") {
+	changed := false
+	if fixResource {
+		want := rt.expectedResource(req.URL.Path)
+		if got, ok := raw["resource"].(string); ok && got != want && stripQuery(got) == stripQuery(want) {
+			raw["resource"] = want
+			changed = true
+		}
+	}
+	if issuer, ok := raw["issuer"].(string); ok && strings.HasSuffix(issuer, "/") {
+		raw["issuer"] = strings.TrimSuffix(issuer, "/")
+		changed = true
+	}
+	if !changed {
 		resp.Body = io.NopCloser(bytes.NewReader(body))
 		return resp, nil
 	}
 
-	raw["issuer"] = strings.TrimSuffix(issuer, "/")
 	fixed, err := json.Marshal(raw)
 	if err != nil {
 		resp.Body = io.NopCloser(bytes.NewReader(body))
 		return resp, nil
 	}
 
-	slog.Debug("Normalized OAuth metadata issuer trailing slash", "url", req.URL.String())
+	slog.Debug("Normalized OAuth metadata response", "url", req.URL.String())
 	resp.Body = io.NopCloser(bytes.NewReader(fixed))
 	resp.ContentLength = int64(len(fixed))
 	resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(fixed)))
@@ -749,7 +788,7 @@ func newOAuthMetadataClient(base http.RoundTripper, serverURL string) *http.Clie
 		originalScheme = u.Scheme
 	}
 	return &http.Client{
-		Transport: newMetadataFixupRoundTripper(base),
+		Transport: newMetadataFixupRoundTripper(base, serverURL),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			// Supplying CheckRedirect replaces net/http's default, so
 			// re-enforce its 10-redirect cap here.
@@ -766,6 +805,16 @@ func newOAuthMetadataClient(base http.RoundTripper, serverURL string) *http.Clie
 			return nil
 		},
 	}
+}
+
+func stripQuery(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	u.RawQuery = ""
+	u.ForceQuery = false
+	return strings.TrimSuffix(u.String(), "/")
 }
 
 func isMetadataEndpoint(path string) bool {
