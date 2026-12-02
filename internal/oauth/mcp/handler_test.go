@@ -770,3 +770,27 @@ func TestConnect_OneLoginOpensOneTab(t *testing.T) {
 	require.Equal(t, int64(1), opens.Load(), "one login must open exactly one browser tab")
 	require.NotNil(t, h.Token(), "the login must yield a usable token")
 }
+
+func TestMetadataFixupQueryServerURL(t *testing.T) {
+	t.Parallel()
+
+	var gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.RawQuery
+		_, _ = w.Write([]byte(`{"resource":"http://example.com/mcp","authorization_servers":["http://example.com"]}`))
+	}))
+	defer srv.Close()
+
+	serverURL := "http://example.com/mcp?token=abc"
+	client := newOAuthMetadataClient(srv.Client().Transport, serverURL)
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/.well-known/oauth-protected-resource/mcp?token=abc", nil)
+	require.NoError(t, err)
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	var got map[string]any
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&got))
+	require.Empty(t, gotQuery)
+	require.Equal(t, serverURL, got["resource"])
+}
